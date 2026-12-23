@@ -2,7 +2,16 @@ import { createInterface } from "node:readline";
 import { basename } from "node:path";
 import { hexToBytes } from "@noble/hashes/utils";
 import { HDKey } from "@scure/bip32";
-import { CallData, ec, encode, hash, num } from "starknet";
+import {
+  CairoCustomEnum,
+  CairoOption,
+  CairoOptionVariant,
+  CallData,
+  ec,
+  encode,
+  hash,
+  num,
+} from "starknet";
 import { HDNodeWallet } from "ethers";
 import {
   DEFAULT_MAINNET_RPC_URL,
@@ -350,12 +359,20 @@ function getLegacyProxyAddresses(pubKey: string): string[] {
   });
 }
 
+// v0.4.0 takes (owner: Signer, guardian: Option<Signer>). Older classes take two felts.
+function getConstructorCalldata(classHash: string, pubKey: string) {
+  if (classHash === v0_4_0_implementationClassHash) {
+    return CallData.compile({
+      owner: new CairoCustomEnum({ Starknet: { pubkey: pubKey } }),
+      guardian: new CairoOption(CairoOptionVariant.None),
+    });
+  }
+  return CallData.compile({ signer: pubKey, guardian: "0" });
+}
+
 function getDirectAddresses(pubKey: string): string[] {
   return directClassHashes.map((classHash) => {
-    const constructorCalldata = CallData.compile({
-      signer: pubKey,
-      guardian: "0",
-    });
+    const constructorCalldata = getConstructorCalldata(classHash, pubKey);
 
     return hash.calculateContractAddressFromHash(
       pubKey,
@@ -446,6 +463,7 @@ async function findCandidateForAddress(
           );
 
           if (version === OldAccountVersion.v0_4_0) {
+            console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
             return null;
           }
 
@@ -560,6 +578,7 @@ async function buildCandidates(seedPhrase: string, scanCount: number) {
           );
 
           if (version === OldAccountVersion.v0_4_0) {
+            console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
             continue;
           }
 
