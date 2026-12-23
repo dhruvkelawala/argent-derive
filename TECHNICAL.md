@@ -75,7 +75,7 @@ For each derivation path (`new`, `old`) and each `index` from `0` to `scanCount-
      - `OldAccountVersion`
      - `ProxyType`
      - `implementationClassHash`
-   - Exclude version `v0_4_0` (already upgraded).
+   - Report version `v0_4_0` as up to date and exclude it.
 4. Candidate is returned (single target mode) or accumulated (full scan mode).
 
 Important guardrails:

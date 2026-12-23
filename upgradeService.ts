@@ -22,12 +22,17 @@ function normalizeHex(value: string): string {
   return num.toHex(value);
 }
 
-export const DEFAULT_MAINNET_RPC_URL = "https://rpc.starknet.lava.build:443";
-export const DEFAULT_TESTNET_RPC_URL = "https://rpc.starknet-testnet.lava.build:443";
+export const DEFAULT_MAINNET_RPC_URL = "https://starknet-rpc.publicnode.com";
+export const DEFAULT_TESTNET_RPC_URL = "https://starknet-sepolia-rpc.publicnode.com";
 
 const configuredUrl = process.env.RPC_URL || DEFAULT_MAINNET_RPC_URL;
 
-export let provider = new RpcProvider({ nodeUrl: configuredUrl });
+// Current nodes reject the "pending" block tag that starknet.js v6 uses by default.
+function createProvider(nodeUrl: string) {
+  return new RpcProvider({ nodeUrl, blockIdentifier: "latest" });
+}
+
+export let provider = createProvider(configuredUrl);
 
 interface RpcHealthCheckResultSuccess {
   ok: true;
@@ -42,11 +47,11 @@ interface RpcHealthCheckResultFailure {
 export type RpcHealthCheckResult = RpcHealthCheckResultSuccess | RpcHealthCheckResultFailure;
 
 export function setConfiguredRpcUrl(rpcUrl: string) {
-  provider = new RpcProvider({ nodeUrl: rpcUrl });
+  provider = createProvider(rpcUrl);
 }
 
 export async function isRpcUrlHealthy(rpcUrl: string): Promise<RpcHealthCheckResult> {
-  const testProvider = new RpcProvider({ nodeUrl: rpcUrl });
+  const testProvider = createProvider(rpcUrl);
   try {
     const chainId = `${await testProvider.getChainId()}`;
     return {
