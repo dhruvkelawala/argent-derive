@@ -67,6 +67,12 @@ Quick start:
 - Enter how many account numbers to check per path (for example `10`)
 - Pick the account number from the list and confirm with `yes` to upgrade
 
+What the upgrade needs depends on the account's version:
+
+- v0.2.3: the account pays for two transactions itself, so it needs some STRK.
+- v0.3.0 and v0.3.1: the tool prints a call for you to submit from another funded wallet.
+- v0.2.0 to v0.2.2: the tool prints a call that moves the account to v0.2.3.1. Submit it from another funded wallet, then run the tool again.
+
 ### Running downloaded release binaries
 
 When users download a release binary, they should run it from a terminal.

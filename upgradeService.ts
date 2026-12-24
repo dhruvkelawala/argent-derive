@@ -5,6 +5,7 @@ import {
   Contract,
   RawArgs,
   Signer,
+  RpcError,
   RpcProvider,
   BigNumberish,
   num,
@@ -16,7 +17,11 @@ import {
   v2hash,
   typedData,
   stark,
+  logger as starknetLogger,
 } from "starknet";
+
+// starknet.js logs fee estimation notes that mean nothing to someone upgrading an account.
+starknetLogger.setLogLevel("ERROR");
 
 function normalizeHex(value: string): string {
   return num.toHex(value);
@@ -27,7 +32,6 @@ export const DEFAULT_TESTNET_RPC_URL = "https://starknet-sepolia-rpc.publicnode.
 
 const configuredUrl = process.env.RPC_URL || DEFAULT_MAINNET_RPC_URL;
 
-// Current nodes reject the "pending" block tag that starknet.js v6 uses by default.
 function createProvider(nodeUrl: string) {
   return new RpcProvider({ nodeUrl, blockIdentifier: "latest" });
 }
@@ -164,6 +168,23 @@ export function getProxyTypeLabel(proxyType: ProxyType): string {
   return ProxyType[proxyType];
 }
 
+/** The contract isn't an account version this tool knows. */
+export class UnknownAccountError extends Error {}
+
+/** Reads the account at an address. Returns null only when the network says nothing is deployed there. */
+export async function findAccount(logger: ILogger, address: string) {
+  try {
+    await provider.getClassHashAt(address);
+  } catch (error) {
+    if (error instanceof RpcError && error.isType("CONTRACT_NOT_FOUND")) {
+      return null;
+    }
+    throw error;
+  }
+  const [version, proxyType, implementationClassHash] = await getAccountVersion(logger, address);
+  return { version, proxyType, implementationClassHash };
+}
+
 export async function getAccountVersion(
   logger: ILogger,
   accountAddress: string,
@@ -219,7 +240,7 @@ export async function getAccountVersion(
       version = OldAccountVersion.v0_4_0;
       break;
     default:
-      throw new Error("Unknown implementation class hash");
+      throw new UnknownAccountError(`class hash ${implementationClassHash}`);
   }
 
   return [version, proxyType, implementationClassHash];
@@ -264,7 +285,7 @@ export async function loadContract(contractAddress: string): Promise<Contract> {
   if (!abi) {
     throw new Error("Error while getting ABI");
   }
-  return new Contract(abi, contractAddress, provider);
+  return new Contract({ abi, address: contractAddress, providerOrAccount: provider });
 }
 
 export function getOutsideCall(call: Call): OutsideCall {
@@ -338,6 +359,11 @@ export async function getOutsideExecutionCall(
   };
 }
 
+async function readStorage(accountAddress: string, variable: string): Promise<string> {
+  const result = await provider.getStorageAt(accountAddress, selector.starknetKeccak(variable));
+  return typeof result === "string" ? result : result.value;
+}
+
 export async function verifyAccountOwnerAndGuardian(
   logger: ILogger,
   accountAddress: string,
@@ -347,7 +373,7 @@ export async function verifyAccountOwnerAndGuardian(
 ) {
   const keyPair = new KeyPair(privateKey);
   const { abi } = await provider.getClassByHash(implementationClassHash);
-  const accountContract = new Contract(abi, accountAddress, provider);
+  const accountContract = new Contract({ abi, address: accountAddress, providerOrAccount: provider });
 
   logger.log("keyPair.pubKey", keyPair.publicKey);
 
@@ -363,8 +389,8 @@ export async function verifyAccountOwnerAndGuardian(
       break;
     case OldAccountVersion.v0_2_3_0:
     case OldAccountVersion.v0_2_3_1:
-      currentSigner = num.toHexString(await provider.getStorageAt(accountAddress, selector.starknetKeccak("_signer")));
-      currentGuardian = num.toHexString(await provider.getStorageAt(accountAddress, selector.starknetKeccak("_guardian")));
+      currentSigner = num.toHexString(await readStorage(accountAddress, "_signer"));
+      currentGuardian = num.toHexString(await readStorage(accountAddress, "_guardian"));
       break;
     case OldAccountVersion.v0_3_0:
     case OldAccountVersion.v0_3_1:
@@ -417,40 +443,74 @@ export async function upgradeOldContract(
   }
 }
 
+/**
+ * Goes through v0.3.1, because Argent warns that upgrading v0.2.3 straight to v0.4.0 can lock the account:
+ * https://github.com/argentlabs/argent-contracts-starknet/blob/main/docs/argent_account_upgrades.md
+ */
 export async function upgradeFrom_0_2_3(
   logger: ILogger,
   accountAddress: string,
   privateKey: string,
   proxyType: ProxyType,
-  targetImplementationClassHash = v0_4_0_implementationClassHash,
-  upgradeCalldata: string[] = ["0"],
 ): Promise<string> {
   if (proxyType === ProxyType.NoProxy) {
     throw new Error("Old version must have a proxy");
   }
 
-  const accountToUpgrade = new Account(provider, accountAddress, privateKey);
+  logger.log("Step 1 of 2: upgrading to v0.3.1");
+  // v0.2.3 only removes its proxy when the calldata isn't empty. "0" is an empty list of calls.
+  await sendUpgrade(logger, accountAddress, privateKey, v0_3_1_implementationClassHash, ["0"]);
 
-  const nonce = await provider.getNonceForAddress(accountAddress);
-  logger.log("nonce", nonce);
+  try {
+    const [version] = await getAccountVersion(logger, accountAddress);
+    if (version !== OldAccountVersion.v0_3_1) {
+      throw new Error(`Expected the account to be on v0_3_1, but it is on ${OldAccountVersion[version]}`);
+    }
 
+    logger.log("Step 2 of 2: upgrading to v0.4.0");
+    return await sendUpgrade(logger, accountAddress, privateKey, v0_4_0_implementationClassHash, []);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : `${error}`;
+    throw new Error(`Step 1 went through, but step 2 didn't finish. Run this tool again to continue.\n${reason}`);
+  }
+}
+
+/** Sends an upgrade paid for by the account itself, and waits until it succeeds. */
+async function sendUpgrade(
+  logger: ILogger,
+  accountAddress: string,
+  privateKey: string,
+  implementation: string,
+  upgradeCalldata: string[],
+): Promise<string> {
+  // A new Account each time, because it remembers the Cairo version and the upgrade changes it.
+  const account = new Account({ provider, address: accountAddress, signer: privateKey });
   const call = {
     contractAddress: accountAddress,
     entrypoint: "upgrade",
-    calldata: CallData.compile({ implementation: targetImplementationClassHash, calldata: upgradeCalldata }),
+    calldata: CallData.compile({ implementation, calldata: upgradeCalldata }),
   };
 
+  let transactionHash: string;
   try {
-    const submitResult = await accountToUpgrade.execute([call]);
-    logger.log("upgrade to v0.4.0 transaction hash", submitResult.transaction_hash);
-    return submitResult.transaction_hash;
-  } catch (err) {
-    if (err instanceof Error && err.message.includes("exceed balance")) {
-      logger.log("Not enough STRK to pay for the upgrade transaction", err.message);
-      throw new Error("Not enough STRK to pay for the upgrade transaction");
+    transactionHash = (await account.execute([call], { tip: 0 })).transaction_hash;
+  } catch (error) {
+    const isTooPoor =
+      error instanceof RpcError &&
+      (error.isType("INSUFFICIENT_ACCOUNT_BALANCE") || error.message.includes("exceed balance"));
+    if (isTooPoor) {
+      throw new Error("Not enough STRK in the account to pay for the upgrade transaction");
     }
-    throw err;
+    throw error;
   }
+
+  logger.log("transaction hash", transactionHash);
+  logger.log("waiting for the network to accept it...");
+  const receipt = await provider.waitForTransaction(transactionHash);
+  if (!receipt.isSuccess()) {
+    throw new Error(`Upgrade transaction ${transactionHash} failed on the network`);
+  }
+  return transactionHash;
 }
 
 export async function upgradeV0(
@@ -471,7 +531,7 @@ export async function upgradeV0(
   }
 
   const { abi } = await provider.getClassByHash(implementationClassHash);
-  const accountContract = new Contract(abi, accountAddress, provider);
+  const accountContract = new Contract({ abi, address: accountAddress, providerOrAccount: provider });
 
   const nonce = (await accountContract.get_nonce()).nonce;
   logger.log("nonce", nonce);
@@ -600,15 +660,6 @@ export async function upgrade_from_0_3_efo(
   logger.log(`8- Restart upgrade after the transaction is confirmed.`);
 
   return upgrade_0_4_call;
-}
-
-export async function isAccountAddressCompatible(address: string): Promise<boolean> {
-  try {
-    await provider.getClassHashAt(address);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function getDefaultDerivationPaths() {
