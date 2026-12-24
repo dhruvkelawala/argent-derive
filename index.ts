@@ -1,38 +1,18 @@
 import { createInterface } from "node:readline";
 import { basename } from "node:path";
-import { hexToBytes } from "@noble/hashes/utils";
-import { HDKey } from "@scure/bip32";
-import {
-  CairoCustomEnum,
-  CairoOption,
-  CairoOptionVariant,
-  CallData,
-  ec,
-  encode,
-  hash,
-  num,
-} from "starknet";
-import { HDNodeWallet } from "ethers";
+import { num } from "starknet";
+import { deriveKeyPairFromSeedPhrase, getAccountAddresses } from "./addresses";
 import {
   DEFAULT_MAINNET_RPC_URL,
   DEFAULT_TESTNET_RPC_URL,
-  getAccountVersion,
+  findAccount,
   getAccountVersionLabel,
-  v0_2_0_implementationClassHash,
-  v0_2_1_implementationClassHash,
-  v0_2_2_implementationClassHash,
-  v0_2_3_0_implementationClassHash,
-  v0_2_3_1_implementationClassHash,
-  v0_2_0_proxyClassHash,
-  v0_3_0_implementationClassHash,
-  v0_3_1_implementationClassHash,
-  v0_4_0_implementationClassHash,
   isRpcUrlHealthy,
   getDefaultDerivationPaths,
   getProxyTypeLabel,
-  isAccountAddressCompatible,
   OldAccountVersion,
   ProxyType,
+  UnknownAccountError,
   upgradeOldContract,
   setConfiguredRpcUrl,
 } from "./upgradeService";
@@ -176,27 +156,6 @@ interface DerivedAccountCandidate {
 const { newPath: NEW_DERIVATION_PATH, oldPath: OLD_DERIVATION_PATH } =
   getDefaultDerivationPaths();
 
-const v2ImplementationHashes = [
-  v0_2_0_implementationClassHash,
-  v0_2_1_implementationClassHash,
-  v0_2_2_implementationClassHash,
-  v0_2_3_0_implementationClassHash,
-  v0_2_3_1_implementationClassHash,
-];
-
-const v2LegacyProxyClassHash = v0_2_0_proxyClassHash;
-
-const directClassHashes = [
-  v0_2_0_implementationClassHash,
-  v0_2_1_implementationClassHash,
-  v0_2_2_implementationClassHash,
-  v0_2_3_0_implementationClassHash,
-  v0_2_3_1_implementationClassHash,
-  v0_3_0_implementationClassHash,
-  v0_3_1_implementationClassHash,
-  v0_4_0_implementationClassHash,
-];
-
 function createQuestioner() {
   const rl = createInterface({
     input: process.stdin,
@@ -313,108 +272,46 @@ async function chooseRpcUrl(ask?: (text: string) => Promise<string>) {
   }
 }
 
-function deriveKeyPair(secret: string, derivationPath: string, index: number) {
-  const hex = encode.removeHexPrefix(num.toHex(secret));
-  const sanitized = encode.sanitizeBytes(hex, 2);
-  const masterNode = HDKey.fromMasterSeed(hexToBytes(sanitized));
-
-  const derivationPathWithIndex = `${derivationPath}/${index}`;
-  const childNode = masterNode.derive(derivationPathWithIndex);
-
-  if (!childNode.privateKey) {
-    throw new Error("childNode.privateKey is undefined");
-  }
-
-  const groundKey = ec.starkCurve.grindKey(childNode.privateKey);
-
-  return {
-    pk: encode.addHexPrefix(groundKey),
-    pubKey: encode.sanitizeHex(ec.starkCurve.getStarkKey(groundKey)),
-  };
-}
-
-function deriveKeyPairFromSeedPhrase(
-  seedPhrase: string,
-  derivationPath: string,
-  index: number,
-) {
-  const ethersWallet = HDNodeWallet.fromPhrase(seedPhrase);
-  return deriveKeyPair(ethersWallet.privateKey, derivationPath, index);
-}
-
-function getLegacyProxyAddresses(pubKey: string): string[] {
-  return v2ImplementationHashes.map((implementation) => {
-    const constructorCalldata = CallData.compile({
-      implementation,
-      selector: hash.getSelectorFromName("initialize"),
-      calldata: CallData.compile({ signer: pubKey, guardian: "0" }),
-    });
-
-    return hash.calculateContractAddressFromHash(
-      pubKey,
-      v2LegacyProxyClassHash,
-      constructorCalldata,
-      0,
-    );
-  });
-}
-
-// v0.4.0 takes (owner: Signer, guardian: Option<Signer>). Older classes take two felts.
-function getConstructorCalldata(classHash: string, pubKey: string) {
-  if (classHash === v0_4_0_implementationClassHash) {
-    return CallData.compile({
-      owner: new CairoCustomEnum({ Starknet: { pubkey: pubKey } }),
-      guardian: new CairoOption(CairoOptionVariant.None),
-    });
-  }
-  return CallData.compile({ signer: pubKey, guardian: "0" });
-}
-
-function getDirectAddresses(pubKey: string): string[] {
-  return directClassHashes.map((classHash) => {
-    const constructorCalldata = getConstructorCalldata(classHash, pubKey);
-
-    return hash.calculateContractAddressFromHash(
-      pubKey,
-      classHash,
-      constructorCalldata,
-      0,
-    );
-  });
-}
-
-function getOldStyleAddresses(pubKey: string) {
-  const legacy = getLegacyProxyAddresses(pubKey).map((address) => ({
-    source: "legacy v0.2 proxy",
-    address,
-  }));
-
-  const direct = getDirectAddresses(pubKey).map((address) => ({
-    source: "direct account class",
-    address,
-  }));
-
-  const uniqueByAddress = new Map<string, string>();
-
-  for (const candidate of [...legacy, ...direct]) {
-    uniqueByAddress.set(candidate.address, candidate.source);
-  }
-
-  return Array.from(uniqueByAddress, ([address, source]) => ({ address, source }));
-}
-
 function normalizeAddress(address: string): string {
   return num.toHex(address).toLowerCase();
 }
 
-async function withTimeout<T>(value: Promise<T>, timeoutMs: number, context: string): Promise<T> {
-  const timeout = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error(`${context} timed out after ${timeoutMs}ms`)), timeoutMs),
-  );
-  return Promise.race([value, timeout]);
+async function withTimeout<T>(value: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([value, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const RPC_CALL_TIMEOUT_MS = 12_000;
+const RPC_ATTEMPTS = 3;
+
+/** Returns null when there is nothing at the address. Throws when the network can't say. */
+async function checkAddress(address: string) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await withTimeout(findAccount({ log: () => {} }, address), RPC_CALL_TIMEOUT_MS);
+    } catch (error) {
+      if (error instanceof UnknownAccountError) {
+        console.log(color.warning(`    ${address} exists, but this tool doesn't know its version: ${error.message}`));
+        return null;
+      }
+      if (attempt === RPC_ATTEMPTS) {
+        const reason = error instanceof Error ? error.message : `${error}`;
+        throw new Error(
+          `The scan stopped early because the network check for ${address} failed ${RPC_ATTEMPTS} times. ` +
+            `You may have accounts it didn't reach. Try again, or use another RPC URL.\nReason: ${reason}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000 * attempt));
+    }
+  }
+}
 
 async function findCandidateForAddress(
   seedPhrase: string,
@@ -422,7 +319,6 @@ async function findCandidateForAddress(
   scanCount: number,
 ): Promise<DerivedAccountCandidate | null> {
   const target = normalizeAddress(targetAddress);
-  const logger = { log: () => {} };
   const derivationPaths = [
     { label: "new", path: NEW_DERIVATION_PATH },
     { label: "old", path: OLD_DERIVATION_PATH },
@@ -434,53 +330,32 @@ async function findCandidateForAddress(
       const accountNumber = index + 1;
       console.log(`  - checking account #${accountNumber}`);
       const { pk, pubKey } = deriveKeyPairFromSeedPhrase(seedPhrase, path, index);
-      const potentialAddresses = getOldStyleAddresses(pubKey);
+      const potentialAddresses = getAccountAddresses(pubKey);
 
       for (const { address, source } of potentialAddresses) {
         if (normalizeAddress(address) !== target) {
           continue;
         }
 
-        let compatible = false;
-        try {
-          compatible = await withTimeout(
-            isAccountAddressCompatible(address),
-            RPC_CALL_TIMEOUT_MS,
-            `address compatibility check for ${address}`,
-          );
-        } catch {
-          continue;
-        }
-        if (!compatible) {
+        const account = await checkAddress(address);
+        if (!account) {
           return null;
         }
 
-        try {
-          const [version, proxyType, implementationClassHash] = await withTimeout(
-            getAccountVersion(logger, address),
-            RPC_CALL_TIMEOUT_MS,
-            `account version check for ${address}`,
-          );
-
-          if (version === OldAccountVersion.v0_4_0) {
-            console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
-            return null;
-          }
-
-          return {
-            address,
-            index,
-            derivationPath: path,
-            privateKey: pk,
-            publicKey: pubKey,
-            source: `${label} derivation path (${source})`,
-            version,
-            proxyType,
-            implementationClassHash,
-          };
-        } catch {
+        if (account.version === OldAccountVersion.v0_4_0) {
+          console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
           return null;
         }
+
+        return {
+          address,
+          index,
+          derivationPath: path,
+          privateKey: pk,
+          publicKey: pubKey,
+          source: `${label} derivation path (${source})`,
+          ...account,
+        };
       }
     }
   }
@@ -536,7 +411,6 @@ async function upgradeCandidate(
 
 async function buildCandidates(seedPhrase: string, scanCount: number) {
   const candidates: DerivedAccountCandidate[] = [];
-  const logger = { log: () => {} };
   const seenAddresses = new Set<string>();
   const derivationPaths = [
     { label: "new", path: NEW_DERIVATION_PATH },
@@ -549,54 +423,34 @@ async function buildCandidates(seedPhrase: string, scanCount: number) {
       const accountNumber = index + 1;
       console.log(`  - checking account #${accountNumber}`);
       const { pk, pubKey } = deriveKeyPairFromSeedPhrase(seedPhrase, path, index);
-      const potentialAddresses = getOldStyleAddresses(pubKey);
+      const potentialAddresses = getAccountAddresses(pubKey);
 
       for (const { address, source } of potentialAddresses) {
         if (seenAddresses.has(address)) {
           continue;
         }
 
-        let compatible = false;
-        try {
-          compatible = await withTimeout(
-            isAccountAddressCompatible(address),
-            RPC_CALL_TIMEOUT_MS,
-            `address compatibility check for ${address}`,
-          );
-        } catch {
-          continue;
-        }
-        if (!compatible) {
+        const account = await checkAddress(address);
+        if (!account) {
           continue;
         }
 
-        try {
-          const [version, proxyType, implementationClassHash] = await withTimeout(
-            getAccountVersion(logger, address),
-            RPC_CALL_TIMEOUT_MS,
-            `account version check for ${address}`,
-          );
-
-          if (version === OldAccountVersion.v0_4_0) {
-            console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
-            continue;
-          }
-
-          seenAddresses.add(address);
-          candidates.push({
-            address,
-            index,
-            derivationPath: path,
-            privateKey: pk,
-            publicKey: pubKey,
-            source: `${label} derivation path (${source})`,
-            version,
-            proxyType,
-            implementationClassHash,
-          });
-        } catch {
+        if (account.version === OldAccountVersion.v0_4_0) {
+          console.log(color.success(`    ${address} is already on v0.4.0 (account #${accountNumber})`));
           continue;
         }
+
+        console.log(color.success(`    found ${address} on ${getAccountVersionLabel(account.version)}`));
+        seenAddresses.add(address);
+        candidates.push({
+          address,
+          index,
+          derivationPath: path,
+          privateKey: pk,
+          publicKey: pubKey,
+          source: `${label} derivation path (${source})`,
+          ...account,
+        });
       }
     }
   }
@@ -708,4 +562,7 @@ async function main() {
   }
 }
 
-void main();
+main().catch((error: unknown) => {
+  console.error(color.error(`\n${error instanceof Error ? error.message : error}`));
+  process.exitCode = 1;
+});

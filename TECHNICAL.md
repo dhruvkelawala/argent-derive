@@ -40,19 +40,20 @@ Entry points:
     `isRpcUrlHealthy`.
   - For `--non-interactive`, default network is Mainnet unless `--network` is set.
 
-- **Address derivation**
+- **Address derivation** (in `addresses.ts`)
   - `deriveKeyPairFromSeedPhrase` derives child keys from the seed phrase.
   - `getDefaultDerivationPaths` returns:
     - `m/44'/9004'/0'/0`
     - `m/2645'/1195502025'/1148870696'/0'/0'`
-  - Legacy candidate addresses are built in
-    `getOldStyleAddresses` via `getLegacyProxyAddresses` and `getDirectAddresses`.
+  - `getAccountAddresses` builds every address an account could have for a public key.
+    `addresses.test.ts` checks it against accounts deployed on mainnet.
 
 - **Discovery**
   - `findCandidateForAddress` scans until a direct target address matches.
   - `buildCandidates` scans both paths for every account number and collects all
     upgradeable results.
-  - `withTimeout` wraps RPC-heavy checks with a 12s timeout.
+  - `checkAddress` gives each check 12 seconds and 3 attempts, then stops the scan with
+    an error, so a network fault never looks like "no accounts found".
   - Duplicate addresses are removed with `seenAddresses`.
 
 - **Upgrade execution orchestration**
@@ -66,12 +67,15 @@ Entry points:
 For each derivation path (`new`, `old`) and each `index` from `0` to `scanCount-1`:
 
 1. Derive private/public key from seed phrase + path + index.
-2. Build all known legacy candidate addresses for that public key (`legacy proxy`
-   and `direct class` variants).
+2. Build all candidate addresses for that public key:
+   - old proxy (v0.2.0 to v0.2.2): the constructor takes the implementation's contract address
+   - new proxy (v0.2.x): the constructor takes the implementation's class hash and the
+     `initialize` call
+   - no proxy (v0.3.0, v0.3.1, v0.4.0)
 3. For each candidate address:
    - Skip if already seen.
-   - Call `isAccountAddressCompatible` (checks if class hash can be read).
-   - Call `getAccountVersion` and unpack:
+   - Call `findAccount`, which returns nothing when no contract is deployed there,
+     and otherwise:
      - `OldAccountVersion`
      - `ProxyType`
      - `implementationClassHash`
@@ -99,9 +103,12 @@ Important guardrails:
 
 ### `upgradeFrom_0_2_3`
 
-- Uses `Account.execute` directly with `upgrade` entrypoint.
-- Returns a real transaction hash when balance is sufficient.
-- Throws when funded account can’t pay gas.
+- Sends two transactions from the account itself: to v0.3.1, then to v0.4.0. Argent
+  [warns](https://github.com/argentlabs/argent-contracts-starknet/blob/main/docs/argent_account_upgrades.md)
+  that going straight to v0.4.0 can lock the account.
+- Waits for the first to succeed and checks the version before it sends the second.
+- Needs STRK in the account for fees, and says so when there isn't enough.
+- If the second step fails, the account stays on v0.3.1 and the tool can be run again.
 
 ### `upgradeV0`
 
@@ -131,9 +138,9 @@ the selected endpoint.
 
 ## Error boundaries and user protections
 
-- `isAccountAddressCompatible` catches unsupported contracts by attempting
-  `getClassHashAt` and returning `false` on failure.
-- Scan and version reads are timeout-wrapped.
+- Only a "contract not found" answer counts as "no account here". Any other failure is
+  retried, then stops the scan and exits with code 1.
+- A contract with an unknown version is reported and skipped.
 - CLI requires explicit `yes` confirmation before upgrade.
 - In non-interactive mode, discovery is allowed but upgrade confirmation/selection is
   not performed; users are instructed to re-run interactively.
